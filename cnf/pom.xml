@@ -1011,3 +1011,4 @@
 		</dependency>
 	</dependencies>
 </project>
+<!-- fork test: trigger automatic dependency submission for Maven -->
