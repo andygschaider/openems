@@ -162,7 +162,15 @@ jobs:
 
           def comps(p):
               d = json.load(open(p))
-              return {(c.get('group', ''), c.get('name', ''), c.get('version', '')) for c in d.get('components', [])}
+              out = set()
+              for c in d.get('components', []):
+                  purl = c.get('purl', '')
+                  m = re.match(r'pkg:maven/([^/]+)/([^@]+)@([^?#]+)', purl)
+                  if m:
+                      out.add((m.group(1), m.group(2), m.group(3)))
+                  else:
+                      out.add((c.get('group', ''), c.get('name', ''), c.get('version', '')))
+              return out
 
           shipped = comps('edge.cdx.json') | comps('backend.cdx.json')
           shipped_ga = {}
@@ -323,6 +331,7 @@ jobs:
 
       - name: Resolve bndrun files
         run: |
+          ./gradlew assemble --console=plain --warn
           ./gradlew resolve --console=plain --warn
           echo "## Changes to bndrun after resolve"
           git diff --stat
