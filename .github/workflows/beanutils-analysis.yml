@@ -1,0 +1,362 @@
+name: beanutils reachability analysis (validation)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: gradle
+
+      - name: Write helper scripts
+        run: |
+          mkdir -p /tmp/h
+          cat > /tmp/h/static_scan.py <<'EOF'
+          import io, re, subprocess, sys, zipfile, os, json, tempfile
+
+          edge = sys.argv[1]
+          TARGETS = {'beanutils': b'org/apache/commons/beanutils', 'opencsv': b'com/opencsv', 'tribuo_csv': b'org/tribuo/data/csv'}
+          PATH_APIS = re.compile(r'Method org/apache/commons/beanutils/[A-Za-z]+\.(getProperty|getNestedProperty|getSimpleProperty|getIndexedProperty|getMappedProperty|setProperty|setNestedProperty|copyProperties|populate|describe)\b')
+
+          def manifest(zf):
+              try:
+                  raw = zf.read('META-INF/MANIFEST.MF').decode('utf-8', 'replace')
+              except KeyError:
+                  return {}
+              raw = raw.replace('\r\n ', '').replace('\n ', '')
+              out = {}
+              for line in raw.splitlines():
+                  if ':' in line:
+                      k, v = line.split(':', 1)
+                      out[k.strip()] = v.strip()
+              return out
+
+          def walk(zf, prefix=''):
+              """yield (entry_name, bytes) for class files incl. nested jars"""
+              for n in zf.namelist():
+                  if n.endswith('.class'):
+                      yield prefix + n, zf.read(n)
+                  elif n.endswith('.jar'):
+                      try:
+                          inner = zipfile.ZipFile(io.BytesIO(zf.read(n)))
+                          yield from walk(inner, prefix + n + '!/')
+                      except zipfile.BadZipFile:
+                          pass
+
+          outer = zipfile.ZipFile(edge)
+          bundles = [n for n in outer.namelist() if n.endswith('.jar')]
+          print(f'## Edge JAR: {len(bundles)} embedded bundle JARs')
+          refs = {k: {} for k in TARGETS}
+          imports = {}
+          for b in bundles:
+              zf = zipfile.ZipFile(io.BytesIO(outer.read(b)))
+              m = manifest(zf)
+              bsn = m.get('Bundle-SymbolicName', b).split(';')[0]
+              ver = m.get('Bundle-Version', '?')
+              imp = m.get('Import-Package', '')
+              for key, pkg in [('beanutils', 'org.apache.commons.beanutils'), ('opencsv', 'com.opencsv'), ('tribuo_csv', 'org.tribuo.data.csv')]:
+                  parts = [p for p in re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', imp) if p.strip().startswith(pkg)]
+                  if parts:
+                      imports.setdefault(key, []).append((bsn, ver, parts))
+              for name, data in walk(zf):
+                  for key, needle in TARGETS.items():
+                      if needle in data:
+                          refs[key].setdefault(bsn, []).append((name, data))
+
+          for key, pkg in [('beanutils', 'org.apache.commons.beanutils'), ('opencsv', 'com.opencsv'), ('tribuo_csv', 'org.tribuo.data.csv')]:
+              print(f'\n## Bundles importing {pkg}* (OSGi Import-Package)')
+              for bsn, ver, parts in imports.get(key, []):
+                  print(f'- {bsn} {ver}: {"; ".join(p.strip() for p in parts)[:400]}')
+              print(f'\n## Bundles whose classes reference {pkg} (bytecode)')
+              for bsn, lst in refs[key].items():
+                  own = (key == 'beanutils' and 'beanutils' in bsn) or (key == 'opencsv' and bsn == 'com.opencsv')
+                  print(f'- {bsn}: {len(lst)} classes' + (' (the library itself)' if own else ''))
+
+          # Callers of path-based beanutils APIs outside beanutils itself
+          print('\n## Calls into path-based BeanUtils/PropertyUtils APIs from outside commons-beanutils')
+          tmp = tempfile.mkdtemp()
+          found = 0
+          for bsn, lst in refs['beanutils'].items():
+              if 'beanutils' in bsn:
+                  continue
+              for name, data in lst:
+                  p = os.path.join(tmp, 'C.class')
+                  open(p, 'wb').write(data)
+                  js = subprocess.run(['javap', '-c', '-p', p], capture_output=True, text=True).stdout
+                  calls = sorted(set(m.group(0).replace('Method ', '') for m in PATH_APIS.finditer(js)))
+                  allcalls = sorted(set(re.findall(r'(?:Method|InterfaceMethod) (org/apache/commons/beanutils/[A-Za-z/$]+\.[A-Za-z<>]+)', js)))
+                  print(f'- {bsn} :: {name}')
+                  print(f'    all beanutils calls: {", ".join(allcalls) if allcalls else "(type reference only)"}')
+                  if calls:
+                      found += 1
+                      print(f'    PATH-BASED: {", ".join(calls)}')
+          print(f'classes with path-based calls: {found}')
+
+          # Who uses tribuo CSV classes
+          print('\n## Classes referencing org/tribuo/data/csv outside tribuo itself')
+          for bsn, lst in refs['tribuo_csv'].items():
+              names = [n for n, _ in lst if not n.startswith('org/tribuo/') and '!/org/tribuo/' not in n]
+              print(f'- {bsn}: {len(lst)} classes, outside org.tribuo: {names[:10]}')
+
+          # OpenEMS bundles referencing opencsv or tribuo csv
+          print('\n## OpenEMS bundles (io.openems.*) referencing opencsv / tribuo-csv / beanutils')
+          for key in TARGETS:
+              for bsn, lst in refs[key].items():
+                  if bsn.startswith('io.openems') and not bsn.startswith('io.openems.wrapper'):
+                      print(f'- {key}: {bsn}: {[n for n, _ in lst][:10]}')
+          print('(end)')
+
+          EOF
+          cat > /tmp/h/runtime_check.sh <<'EOF'
+          #!/bin/bash
+          # usage: runtime_check.sh <edge.jar> <label>
+          JAR=$(realpath "$1"); LABEL=$2
+          mkdir -p rt-$LABEL cl && cd rt-$LABEL
+          java -Xlog:class+load=info:file=../cl/edge-$LABEL.log -jar "$JAR" > ../edge-$LABEL-stdout.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -u admin:admin http://localhost:8080/system/console/bundles.json)
+            [ "$code" = "200" ] && break
+            sleep 3
+          done
+          echo "## Runtime ($LABEL): web console HTTP $code after ~$((i*3))s"
+          sleep 30
+          curl -s -u admin:admin http://localhost:8080/system/console/bundles.json > ../bundles-$LABEL.json
+          python3 - "$LABEL" <<'PY'
+          import json, sys, urllib.request, base64
+          label = sys.argv[1]
+          d = json.load(open(f'../bundles-{label}.json'))
+          print('bundle status line:', d.get('status'))
+          auth = base64.b64encode(b'admin:admin').decode()
+          def get(url):
+              r = urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth})
+              return json.load(urllib.request.urlopen(r))
+          for b in d['data']:
+              if b['symbolicName'] in ('org.apache.commons.commons-beanutils', 'com.opencsv', 'io.openems.wrapper.tribuo', 'io.openems.edge.predictor.api', 'io.openems.edge.predictor.production.linearmodel'):
+                  det = get(f"http://localhost:8080/system/console/bundles/{b['id']}.json")['data'][0]
+                  props = {p['key']: p['value'] for p in det.get('props', [])}
+                  imp = props.get('Importing Bundles', [])
+                  print(f"- {b['symbolicName']} {b['version']} state={b['state']}")
+                  print(f"    importing bundles: {imp}")
+          PY
+          kill $PID; sleep 3
+          cd ..
+          echo "## Class loading in the running Edge ($LABEL)"
+          echo "classes loaded total: $(grep -c . cl/edge-$LABEL.log)"
+          for p in org.apache.commons.beanutils com.opencsv org.tribuo; do echo "$p: $(grep -c "$p\." cl/edge-$LABEL.log)"; done
+          echo "Edge stdout errors (first 15):"; grep -i -E "error|exception" edge-$LABEL-stdout.log | head -15
+
+          EOF
+          cat > /tmp/h/claims_check.py <<'EOF'
+          import json, re, xml.etree.ElementTree as ET
+
+          def comps(p):
+              d = json.load(open(p))
+              return {(c.get('group', ''), c.get('name', ''), c.get('version', '')) for c in d.get('components', [])}
+
+          shipped = comps('edge.cdx.json') | comps('backend.cdx.json')
+          shipped_ga = {}
+          for g, a, v in shipped:
+              shipped_ga.setdefault((g, a), set()).add(v)
+
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          declared = {(d.find('m:groupId', ns).text, d.find('m:artifactId', ns).text)
+                      for d in ET.parse('cnf/pom.xml').getroot().findall('m:dependencies/m:dependency', ns)}
+          resolved = []
+          for l in open('mvn-resolved.txt'):
+              m = re.match(r'\s*([^:\s]+):([^:]+):[^:]+:(?:[^:]+:)?([^:]+):(compile|runtime)', l)
+              if m:
+                  resolved.append((m.group(1), m.group(2), m.group(3)))
+          und = sorted(r for r in resolved if (r[0], r[1]) not in declared)
+          same_ver = [r for r in und if r in shipped]
+          any_ver = [r for r in und if (r[0], r[1]) in shipped_ga]
+          print(f'## Undeclared transitive runtime deps of cnf/pom.xml: {len(und)}')
+          print(f'shipped in Edge or Backend JAR (same version): {len(same_ver)}')
+          print(f'shipped in another version: {len(any_ver) - len(same_ver)}')
+          print(f'not found in the shipped JARs: {len(und) - len(any_ver)}')
+          print('shipped (same version):', ', '.join(f'{g}:{a}:{v}' for g, a, v in same_ver))
+          print('not shipped:', ', '.join(f'{g}:{a}:{v}' for g, a, v in und if (g, a) not in shipped_ga))
+
+          print('\n## Packages behind the Gradle auto-submission alerts')
+          for g, a, v in [('org.bouncycastle', 'bcprov-jdk18on', '1.84'), ('com.fasterxml.jackson.core', 'jackson-core', '2.14.2'),
+                          ('com.fasterxml.jackson.core', 'jackson-databind', '2.14.2'), ('com.google.guava', 'guava', '33.5.0-jre'),
+                          ('org.codehaus.plexus', 'plexus-utils', '3.3.0'), ('org.apache.commons', 'commons-lang3', '3.8.1')]:
+              vs = shipped_ga.get((g, a), set())
+              print(f'- {g}:{a}:{v} shipped in that version: {v in vs}; shipped versions: {sorted(vs) or "none"}')
+
+          EOF
+          chmod +x /tmp/h/runtime_check.sh
+
+      - name: Install Trivy and Syft
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Build Edge and Backend
+        run: ./gradlew buildEdge buildBackend --console=plain --warn
+
+      - name: Static analysis of the Edge JAR
+        run: python3 /tmp/h/static_scan.py build/openems-edge.jar | tee static.txt
+
+      - name: Predictor unit tests with class-load logging (baseline)
+        run: |
+          mkdir -p cl-tests
+          JAVA_TOOL_OPTIONS="-Xlog:class+load=info:file=$PWD/cl-tests/jvm-%p.log" ./gradlew --no-daemon :io.openems.edge.predictor.api:test --rerun :io.openems.edge.predictor.production.linearmodel:test --rerun --console=plain --warn 2>&1 | tail -20 || true
+          echo "## Unit tests (baseline)"
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = 0
+          for x in glob.glob('io.openems.edge.predictor.*/**/TEST-*.xml', recursive=True):
+              r = ET.parse(x).getroot(); t += int(r.get('tests', 0)); f += int(r.get('failures', 0)); e += int(r.get('errors', 0))
+          print(f'tests run: {t}, failures: {f}, errors: {e}')
+          for log in sorted(glob.glob('cl-tests/jvm-*.log')):
+              s = open(log, errors='replace').read()
+              if 'junit' not in s:
+                  continue
+              print(log, '| org.tribuo:', s.count(' org.tribuo.'), '| com.opencsv:', s.count(' com.opencsv.'), '| org.apache.commons.beanutils:', s.count(' org.apache.commons.beanutils.'))
+          PY
+
+      - name: Runtime check of the running Edge (baseline)
+        run: /tmp/h/runtime_check.sh build/openems-edge.jar baseline | tee runtime-baseline.txt
+
+      - name: Trivy scan of the Edge JAR (baseline)
+        run: |
+          mkdir -p scan-baseline && cp build/openems-edge.jar scan-baseline/
+          trivy rootfs --quiet --scanners vuln --severity HIGH,CRITICAL --format table scan-baseline | tee trivy-baseline.txt
+
+      - name: Check claims of the forum proposal
+        run: |
+          syft scan -q file:build/openems-edge.jar -o cyclonedx-json=edge.cdx.json
+          syft scan -q file:build/openems-backend.jar -o cyclonedx-json=backend.cdx.json
+          mvn -B -q -f cnf/pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:list -DincludeScope=runtime -DoutputFile=$PWD/mvn-resolved.txt
+          python3 /tmp/h/claims_check.py | tee claims.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analysis-baseline
+          path: |
+            static.txt
+            runtime-baseline.txt
+            trivy-baseline.txt
+            claims.txt
+            bundles-baseline.json
+            edge-baseline-stdout.log
+
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: gradle
+
+      - name: Write helper scripts
+        run: |
+          mkdir -p /tmp/h
+          cat > /tmp/h/runtime_check.sh <<'EOF'
+          #!/bin/bash
+          JAR=$(realpath "$1"); LABEL=$2
+          mkdir -p rt-$LABEL cl && cd rt-$LABEL
+          java -Xlog:class+load=info:file=../cl/edge-$LABEL.log -jar "$JAR" > ../edge-$LABEL-stdout.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -u admin:admin http://localhost:8080/system/console/bundles.json)
+            [ "$code" = "200" ] && break
+            sleep 3
+          done
+          echo "## Runtime ($LABEL): web console HTTP $code after ~$((i*3))s"
+          sleep 30
+          curl -s -u admin:admin http://localhost:8080/system/console/bundles.json > ../bundles-$LABEL.json
+          python3 - "$LABEL" <<'PY'
+          import json, sys, urllib.request, base64
+          label = sys.argv[1]
+          d = json.load(open(f'../bundles-{label}.json'))
+          print('bundle status line:', d.get('status'))
+          auth = base64.b64encode(b'admin:admin').decode()
+          def get(url):
+              r = urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth})
+              return json.load(urllib.request.urlopen(r))
+          for b in d['data']:
+              if b['symbolicName'] in ('org.apache.commons.commons-beanutils', 'com.opencsv', 'io.openems.wrapper.tribuo', 'io.openems.edge.predictor.api', 'io.openems.edge.predictor.production.linearmodel'):
+                  det = get(f"http://localhost:8080/system/console/bundles/{b['id']}.json")['data'][0]
+                  props = {p['key']: p['value'] for p in det.get('props', [])}
+                  imp = props.get('Importing Bundles', [])
+                  print(f"- {b['symbolicName']} {b['version']} state={b['state']}")
+                  print(f"    importing bundles: {imp}")
+          PY
+          kill $PID; sleep 3
+          cd ..
+          echo "## Class loading in the running Edge ($LABEL)"
+          echo "classes loaded total: $(grep -c . cl/edge-$LABEL.log)"
+          for p in org.apache.commons.beanutils com.opencsv org.tribuo; do echo "$p: $(grep -c "$p\." cl/edge-$LABEL.log)"; done
+          echo "Edge stdout errors (first 15):"; grep -i -E "error|exception" edge-$LABEL-stdout.log | head -15
+          EOF
+          chmod +x /tmp/h/runtime_check.sh
+
+      - name: Install Trivy
+        run: curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Declare commons-beanutils 1.11.0 in cnf/pom.xml
+        run: |
+          python3 - <<'PY'
+          p = 'cnf/pom.xml'
+          s = open(p).read()
+          dep = '\t\t<dependency>\n\t\t\t<groupId>commons-beanutils</groupId>\n\t\t\t<artifactId>commons-beanutils</artifactId>\n\t\t\t<version>1.11.0</version>\n\t\t</dependency>\n'
+          i = s.rindex('\t</dependencies>')
+          open(p, 'w').write(s[:i] + dep + s[i:])
+          PY
+          git diff cnf/pom.xml
+
+      - name: Resolve bndrun files
+        run: |
+          ./gradlew resolve --console=plain --warn
+          echo "## Changes to bndrun after resolve"
+          git diff --stat
+          git diff -U0 io.openems.edge.application/EdgeApp.bndrun io.openems.backend.application/BackendApp.bndrun | tee bndrun-diff.txt
+
+      - name: Build Edge
+        run: ./gradlew buildEdge --console=plain --warn
+
+      - name: Predictor unit tests (fix)
+        run: |
+          ./gradlew --no-daemon :io.openems.edge.predictor.api:test --rerun :io.openems.edge.predictor.production.linearmodel:test --rerun --console=plain --warn 2>&1 | tail -20 || true
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = 0
+          for x in glob.glob('io.openems.edge.predictor.*/**/TEST-*.xml', recursive=True):
+              r = ET.parse(x).getroot(); t += int(r.get('tests', 0)); f += int(r.get('failures', 0)); e += int(r.get('errors', 0))
+          print(f'## Unit tests (fix): tests run: {t}, failures: {f}, errors: {e}')
+          PY
+
+      - name: Runtime check of the running Edge (fix)
+        run: /tmp/h/runtime_check.sh build/openems-edge.jar fix | tee runtime-fix.txt
+
+      - name: Trivy scan of the Edge JAR (fix)
+        run: |
+          mkdir -p scan-fix && cp build/openems-edge.jar scan-fix/
+          trivy rootfs --quiet --scanners vuln --severity HIGH,CRITICAL --format table scan-fix | tee trivy-fix.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analysis-fix
+          path: |
+            bndrun-diff.txt
+            runtime-fix.txt
+            trivy-fix.txt
+            bundles-fix.json
+            edge-fix-stdout.log
