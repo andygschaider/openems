@@ -1,0 +1,41 @@
+name: SBOM from built JARs to dependency graph (validation)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: gradle
+
+      - name: Build Edge and Backend
+        run: ./gradlew buildEdge buildBackend --console=plain --warn
+
+      - name: SBOM Edge
+        id: sbom-edge
+        uses: anchore/sbom-action@v0
+        with:
+          file: build/openems-edge.jar
+          format: cyclonedx-json
+          artifact-name: openems-edge.cdx.json
+          dependency-snapshot: true
+
+      - name: SBOM Backend
+        id: sbom-backend
+        uses: anchore/sbom-action@v0
+        with:
+          file: build/openems-backend.jar
+          format: cyclonedx-json
+          artifact-name: openems-backend.cdx.json
+          dependency-snapshot: true
